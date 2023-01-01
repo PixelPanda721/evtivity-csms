@@ -1,0 +1,566 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1775765510125,
+      "tag": "0000_initial_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1775765510126,
+      "tag": "0001_seed_defaults",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1777655325079,
+      "tag": "0002_decouple_css_stations",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1777948644533,
+      "tag": "0003_gray_aaron_stack",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1777949451134,
+      "tag": "0004_dizzy_human_torch",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1778117400000,
+      "tag": "0005_add_reservation_id_seq",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1778204000000,
+      "tag": "0006_periodic_jobs_to_worker",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1778293000000,
+      "tag": "0007_reservation_max_hours_setting",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1778293000001,
+      "tag": "0008_amused_living_lightning",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1778293000002,
+      "tag": "0009_spotty_bulldozer",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1778293000003,
+      "tag": "0010_station_message_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1778293000004,
+      "tag": "0011_station_message_refresh_cron",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1778293000005,
+      "tag": "0012_update_default_logo",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1778342330421,
+      "tag": "0013_config_template_station_fk",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1778347085883,
+      "tag": "0014_config_template_unique_station",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1778400000000,
+      "tag": "0015_firmware_updates_request_id_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1778500000000,
+      "tag": "0016_reservation_active_session_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1778600000000,
+      "tag": "0017_reservation_cancel_metadata",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1778700000000,
+      "tag": "0018_payment_audit_actor",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1778700000001,
+      "tag": "0019_payment_capture_retry_cron",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1778700000002,
+      "tag": "0020_payment_records_payment_method",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1778700000003,
+      "tag": "0021_driver_tokens_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1778700000004,
+      "tag": "0022_left_riptide",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1778700000005,
+      "tag": "0023_broken_blink",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1778700000006,
+      "tag": "0024_spotty_edwin_jarvis",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1778700000007,
+      "tag": "0025_wakeful_mojo",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1778700000008,
+      "tag": "0026_mixed_glorian",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1778700000009,
+      "tag": "0027_huge_marauders",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1778700000010,
+      "tag": "0028_reservation_audit_session_failed",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1778700000011,
+      "tag": "0029_authorize_attempts_matched_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1778700000012,
+      "tag": "0030_pricing_audit_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1778700000013,
+      "tag": "0031_pricing_default_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1778700000014,
+      "tag": "0032_pricing_assignment_audit_value",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1778700000015,
+      "tag": "0033_audit_logs_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1778700000016,
+      "tag": "0034_audit_logs_entity_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1778700000017,
+      "tag": "0035_unify_legacy_audit_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1778700000018,
+      "tag": "0036_seed_vehicle_efficiency_lookup",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1778700000019,
+      "tag": "0037_seed_dashboard_snapshot_cron",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1778700000020,
+      "tag": "0038_seed_missing_cron_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1778700000021,
+      "tag": "0039_fleet_member_uniqueness",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1778700000022,
+      "tag": "0040_seed_mfa_disabled_driver_event",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1778700000023,
+      "tag": "0041_add_driver_stripe_customer_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1778700000024,
+      "tag": "0042_seed_payment_failure_station_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1778700000025,
+      "tag": "0043_seed_station_message_event_ttl",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1778700000026,
+      "tag": "0044_meter_values_dedup_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1778700000027,
+      "tag": "0045_firmware_status_enum_ocpp21_complete",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1778700000028,
+      "tag": "0046_firmware_campaign_stations_campaign_status_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1778700000029,
+      "tag": "0047_rename_plaintext_secrets_to_enc",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1778700000030,
+      "tag": "0048_backfill_audit_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "7",
+      "when": 1778700000031,
+      "tag": "0049_reservation_activation_cancel_reasons",
+      "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1778700000032,
+      "tag": "0050_seed_log_retention_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1778700000033,
+      "tag": "0051_seed_portal_registration_enabled",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1778700000034,
+      "tag": "0052_drivers_email_partial_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1778700000035,
+      "tag": "0053_station_image_audit_reordered",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1778700000036,
+      "tag": "0054_seed_mfa_challenge_prune_cron",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1778700000037,
+      "tag": "0055_seed_refresh_token_prune_cron",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1778700000038,
+      "tag": "0056_dashboard_snapshot_cron_shift_to_11utc",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "7",
+      "when": 1778700000039,
+      "tag": "0057_add_maintenance_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1778700000040,
+      "tag": "0058_backfill_maintenance_perms_for_operators",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1778700000041,
+      "tag": "0059_seed_maintenance_settings_and_cron",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1778700000042,
+      "tag": "0060_seed_maintenance_driver_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1778700000043,
+      "tag": "0061_add_maintenance_audit_updated",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1778700000044,
+      "tag": "0062_add_partner_registration_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1778700000045,
+      "tag": "0063_reseed_missing_cron_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1778700000046,
+      "tag": "0064_backfill_unknown_connector_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1778700000047,
+      "tag": "0065_add_simulator_persistence_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1778700000048,
+      "tag": "0066_add_simulator_auth_cache_and_preserved_tx",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1778700000049,
+      "tag": "0067_add_missing_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1780683708302,
+      "tag": "0068_seed_invoice_driver_event",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1780692448960,
+      "tag": "0069_animated_default_logo",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1780713457034,
+      "tag": "0070_meter_values_session_measurand_ts_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1780714457034,
+      "tag": "0071_maintenance_event_stations",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1780715457034,
+      "tag": "0072_seed_event_retention_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1780716457034,
+      "tag": "0073_meter_values_index_rationalization",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1780717457034,
+      "tag": "0074_ocpp_message_logs_station_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1780803326766,
+      "tag": "0075_meter_values_standalone_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1780805579649,
+      "tag": "0076_meter_values_covering_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1780885351106,
+      "tag": "0077_fix_ocpp_setting_key_case",
+      "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1780971751106,
+      "tag": "0078_add_electricity_cost",
+      "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "7",
+      "when": 1781058151106,
+      "tag": "0079_seed_electricity_rates",
+      "breakpoints": true
+    }
+  ]
+}

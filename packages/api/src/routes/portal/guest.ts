@@ -1,0 +1,1045 @@
+// Copyright (c) 2024-2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import crypto from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { eq, and, or, asc, sql } from 'drizzle-orm';
+import type Stripe from 'stripe';
+import { db } from '@evtivity/database';
+import {
+  chargingStations,
+  connectors,
+  evses,
+  guestSessions,
+  chargingSessions,
+  meterValues,
+  paymentRecords,
+  reservations,
+  sites,
+} from '@evtivity/database';
+import { checkStationOnboarded } from '../../lib/onboarding-gate.js';
+import { zodSchema } from '../../lib/zod-schema.js';
+import { getPubSub } from '../../lib/pubsub.js';
+import { successResponse, itemResponse, errorWith } from '../../lib/response-schemas.js';
+import { ERROR_CODES } from '../../lib/error-codes.generated.js';
+import { sendOcppCommandAndWait, triggerAndWaitForStatus } from '../../lib/ocpp-command.js';
+import {
+  isStationCheckRateLimited,
+  isGuestSessionRateLimited,
+  getCachedConnectorStatus,
+  setCachedConnectorStatus,
+} from '../../lib/rate-limiters.js';
+import { getStripeConfig } from '../../services/stripe.service.js';
+import { resolveTariff, isTariffFree } from '../../services/tariff.service.js';
+import { isEvseInReservationBuffer } from '../../lib/reservation-buffer.js';
+import { getActiveMaintenanceForStation } from '../../services/maintenance.service.js';
+
+const guestPricingInfo = z
+  .object({
+    currency: z.string().length(3).describe('ISO 4217 currency code'),
+    pricePerKwh: z.string().nullable().describe('Energy price per kWh in major currency units'),
+    pricePerMinute: z
+      .string()
+      .nullable()
+      .describe('Time price per minute while charging in major currency units'),
+    pricePerSession: z.string().nullable().describe('Flat session fee in major currency units'),
+    idleFeePricePerMinute: z
+      .string()
+      .nullable()
+      .describe('Idle fee per minute (after grace period) in major currency units'),
+    taxRate: z.string().nullable().describe('Sales tax rate as a decimal (e.g. 0.0875 = 8.75%)'),
+    isFreeVend: z
+      .boolean()
+      .optional()
+      .describe('True when the station&#39;s site has free vend enabled'),
+  })
+  .passthrough();
+
+const chargerConfigResponse = z
+  .object({
+    paymentEnabled: z
+      .boolean()
+      .describe('Whether Stripe is configured for this station and payment is required'),
+    isFree: z.boolean().describe('Whether the station is free to use (no payment required)'),
+    publishableKey: z
+      .string()
+      .max(255)
+      .optional()
+      .describe('Stripe publishable key for the configured Stripe account'),
+    currency: z.string().length(3).optional().describe('ISO 4217 currency code'),
+    preAuthAmountCents: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe('Pre-authorization hold amount in cents'),
+    pricing: guestPricingInfo
+      .optional()
+      .describe('Resolved pricing for this station (null when no tariff is assigned)'),
+  })
+  .passthrough();
+
+const guestStartResponse = z
+  .object({
+    sessionToken: z
+      .string()
+      .length(20)
+      .describe('Opaque session token used to track the guest session lifecycle'),
+  })
+  .passthrough();
+
+const guestStatusResponse = z
+  .object({
+    status: z
+      .enum(['pending_payment', 'payment_authorized', 'charging', 'completed', 'failed', 'expired'])
+      .describe('Guest session lifecycle state'),
+    stationOcppId: z.string().max(255).describe('OCPP station identity'),
+    evseId: z.number().int().min(1).describe('EVSE ID on the station'),
+    isSimulator: z
+      .boolean()
+      .optional()
+      .describe('Whether the station is a simulator (drives portal hints)'),
+    energyDeliveredWh: z.coerce
+      .number()
+      .min(0)
+      .nullable()
+      .optional()
+      .describe('Energy delivered so far in Watt-hours'),
+    currentCostCents: z
+      .number()
+      .int()
+      .min(0)
+      .nullable()
+      .optional()
+      .describe('Running cost in cents'),
+    finalCostCents: z
+      .number()
+      .int()
+      .min(0)
+      .nullable()
+      .optional()
+      .describe('Final captured cost in cents (set when the session completes)'),
+    currency: z.string().length(3).nullable().optional().describe('ISO 4217 currency code'),
+    failureReason: z
+      .string()
+      .max(500)
+      .nullable()
+      .optional()
+      .describe('Failure reason from Stripe or the OCPP layer when status is failed'),
+    startedAt: z.coerce.date().nullable().optional().describe('Charging start timestamp'),
+    endedAt: z.coerce.date().nullable().optional().describe('Charging end timestamp'),
+    idleStartedAt: z.coerce
+      .date()
+      .nullable()
+      .optional()
+      .describe('Timestamp the EV stopped drawing power, used to bill idle fees'),
+  })
+  .passthrough();
+
+const guestPowerHistoryItem = z
+  .object({
+    timestamp: z.coerce.date().describe('Meter sample timestamp'),
+    powerW: z.number().min(0).describe('Active power in Watts'),
+  })
+  .passthrough();
+
+const guestEnergyHistoryItem = z
+  .object({
+    timestamp: z.coerce.date().describe('Meter sample timestamp'),
+    energyWh: z
+      .number()
+      .min(0)
+      .describe('Cumulative energy delivered in Watt-hours since session start'),
+  })
+  .passthrough();
+
+const chargerConfigParams = z.object({
+  stationId: z.string().min(1).max(255).describe('OCPP station identifier'),
+  evseId: z.coerce.number().int().min(1).describe('EVSE ID on the station'),
+});
+
+const guestStartBody = z.object({
+  paymentMethodId: z.string().min(1).max(255).optional(),
+  guestEmail: z.string().email().max(255).optional(),
+});
+
+const sessionTokenParams = z.object({
+  // Generated tokens are 20-char hex (10 random bytes) per the OCPP 1.6
+  // idTag maxLength constraint. Pin the validator to that exact format
+  // so a malformed token (typo, SQLi attempt, brute-force enumeration)
+  // fails fast at parse time without burning a DB lookup.
+  sessionToken: z
+    .string()
+    .regex(/^[0-9a-f]{20}$/, 'sessionToken must be 20 hex characters')
+    .describe('Guest session token returned from the start endpoint (20-char hex)'),
+});
+
+export function portalGuestRoutes(app: FastifyInstance): void {
+  const guestCheckStatusParams = z.object({
+    stationId: z.string().describe('Station OCPP ID'),
+    evseId: z.coerce.number().describe('EVSE ID'),
+  });
+
+  app.post(
+    '/portal/guest/check-status/:stationId/:evseId',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Check connector status via TriggerMessage (guest)',
+        description:
+          'Public version of the check-status flow used by the guest charging UI. Dispatches OCPP TriggerMessage(StatusNotification) and waits up to 10s for a fresh status report. Per-station rate limited (5/min) to prevent unauthenticated abuse.',
+        operationId: 'guestCheckConnectorStatus',
+        security: [],
+        params: zodSchema(guestCheckStatusParams),
+        response: {
+          200: itemResponse(
+            z
+              .object({
+                connectorStatus: z
+                  .string()
+                  .nullable()
+                  .describe(
+                    'Refreshed connector status, or null when the station is offline or did not respond',
+                  ),
+                error: z
+                  .string()
+                  .optional()
+                  .describe('Human-readable reason the status could not be refreshed'),
+              })
+              .passthrough(),
+          ),
+          404: errorWith('Resource not found', [
+            ERROR_CODES.CONNECTOR_NOT_FOUND,
+            ERROR_CODES.STATION_NOT_FOUND,
+          ]),
+          429: errorWith('Rate limit exceeded', [ERROR_CODES.RATE_LIMITED]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const { stationId, evseId } = request.params as z.infer<typeof guestCheckStatusParams>;
+
+      const [station] = await db
+        .select({
+          id: chargingStations.id,
+          stationId: chargingStations.stationId,
+          isOnline: chargingStations.isOnline,
+          ocppProtocol: chargingStations.ocppProtocol,
+        })
+        .from(chargingStations)
+        .where(eq(chargingStations.stationId, stationId));
+
+      if (station == null) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+      if (!station.isOnline) {
+        return { connectorStatus: null, error: 'Station is offline' };
+      }
+
+      // Cache lookup before rate-limit charge so concurrent drivers at a busy
+      // station share one TriggerMessage round-trip instead of locking each
+      // other out at the 5-per-minute station ceiling.
+      const cached = getCachedConnectorStatus(stationId, evseId);
+      if (cached != null) {
+        return { connectorStatus: cached.status, error: cached.error };
+      }
+
+      if (isStationCheckRateLimited(stationId)) {
+        await reply
+          .status(429)
+          .send({ error: 'Too many status checks for this station', code: 'RATE_LIMITED' });
+        return;
+      }
+
+      const connectorRows = await db.execute<{ connector_id: number }>(
+        sql`SELECT c.connector_id FROM connectors c
+            JOIN evses e ON c.evse_id = e.id
+            WHERE e.station_id = ${station.id} AND e.evse_id = ${evseId}
+            ORDER BY c.connector_id ASC LIMIT 1`,
+      );
+      const connectorRow = connectorRows[0];
+      if (connectorRow == null) {
+        await reply.status(404).send({ error: 'Connector not found', code: 'CONNECTOR_NOT_FOUND' });
+        return;
+      }
+      const connectorId = connectorRow.connector_id;
+
+      const result = await triggerAndWaitForStatus(
+        stationId,
+        evseId,
+        connectorId,
+        station.id,
+        station.ocppProtocol ?? undefined,
+      );
+
+      setCachedConnectorStatus(stationId, evseId, {
+        status: result.status,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+
+      return { connectorStatus: result.status, error: result.error };
+    },
+  );
+
+  app.get(
+    '/portal/guest/charger-config/:stationId/:evseId',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Get charger payment configuration for guest charging',
+        operationId: 'portalGuestGetChargerConfig',
+        security: [],
+        params: zodSchema(chargerConfigParams),
+        response: {
+          200: itemResponse(chargerConfigResponse),
+          404: errorWith('Resource not found', [
+            ERROR_CODES.EVSE_NOT_FOUND,
+            ERROR_CODES.STATION_NOT_FOUND,
+          ]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as z.infer<typeof chargerConfigParams>;
+
+      const [station] = await db
+        .select({
+          id: chargingStations.id,
+          siteId: chargingStations.siteId,
+          isSimulator: chargingStations.isSimulator,
+          freeVendEnabled: sites.freeVendEnabled,
+        })
+        .from(chargingStations)
+        .leftJoin(sites, eq(chargingStations.siteId, sites.id))
+        .where(eq(chargingStations.stationId, params.stationId));
+
+      if (station == null) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+
+      // Verify EVSE exists
+      const [evse] = await db
+        .select({ id: evses.id })
+        .from(evses)
+        .where(and(eq(evses.stationId, station.id), eq(evses.evseId, params.evseId)));
+
+      if (evse == null) {
+        await reply.status(404).send({ error: 'EVSE not found', code: 'EVSE_NOT_FOUND' });
+        return;
+      }
+
+      // Free-vend overrides any tariff: event-projections skips the payment
+      // gate and bills $0 regardless of what tariff is configured. The guest
+      // checkout must treat it as free so the UI doesn't ask for a card and
+      // the start endpoint doesn't try to pre-auth.
+      const tariff = await resolveTariff(station.id, null);
+      const isFree = station.freeVendEnabled === true || isTariffFree(tariff);
+
+      // Free-vend overrides whatever tariff is assigned. Return a pricing
+      // object with isFreeVend: true so the portal PricingDisplay renders
+      // the Free Vend badge instead of the (irrelevant) paid breakdown.
+      // When no tariff is assigned at a free-vend site, synthesize a zeroed
+      // pricing object so the badge still surfaces.
+      const pricing =
+        station.freeVendEnabled === true
+          ? {
+              currency: tariff?.currency ?? 'USD',
+              pricePerKwh: null,
+              pricePerMinute: null,
+              pricePerSession: null,
+              idleFeePricePerMinute: null,
+              taxRate: null,
+              isFreeVend: true,
+            }
+          : tariff != null
+            ? {
+                currency: tariff.currency,
+                pricePerKwh: tariff.pricePerKwh,
+                pricePerMinute: tariff.pricePerMinute,
+                pricePerSession: tariff.pricePerSession,
+                idleFeePricePerMinute: tariff.idleFeePricePerMinute,
+                taxRate: tariff.taxRate,
+              }
+            : undefined;
+
+      const config = await getStripeConfig(station.siteId ?? null);
+      if (config == null) {
+        return { paymentEnabled: false, isFree, isSimulator: station.isSimulator, pricing };
+      }
+
+      return {
+        paymentEnabled: true,
+        isFree,
+        isSimulator: station.isSimulator,
+        publishableKey: config.publishableKey,
+        currency: config.currency,
+        preAuthAmountCents: config.preAuthAmountCents,
+        pricing,
+      };
+    },
+  );
+
+  app.post(
+    '/portal/guest/start/:stationId/:evseId',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Start a guest charging session with payment',
+        description:
+          'Creates a guest_sessions row with a 20-character session token (unique per guest), creates a Stripe PaymentIntent with capture_method=manual for paid sessions (free sessions skip Stripe), and dispatches RequestStartTransaction with the token as the OCPP idToken. Rate limited 5/min per IP. Returns 504 if the station does not ack within 35s (cancels the pre-auth and rolls back the row).',
+        operationId: 'portalGuestStartCharging',
+        security: [],
+        params: zodSchema(chargerConfigParams),
+        body: zodSchema(guestStartBody),
+        response: {
+          200: itemResponse(guestStartResponse),
+          400: errorWith('Bad request', [
+            ERROR_CODES.CONNECTOR_NOT_AVAILABLE,
+            ERROR_CODES.EMAIL_REQUIRED,
+            ERROR_CODES.PAYMENT_FAILED,
+            ERROR_CODES.PAYMENT_METHOD_REQUIRED,
+            ERROR_CODES.PAYMENT_NOT_CONFIGURED,
+            ERROR_CODES.STATION_OFFLINE,
+          ]),
+          403: errorWith('Forbidden', [
+            ERROR_CODES.CONNECTOR_RESERVED,
+            ERROR_CODES.STATION_OFFLINE,
+          ]),
+          404: errorWith('Resource not found', [
+            ERROR_CODES.EVSE_NOT_FOUND,
+            ERROR_CODES.STATION_NOT_FOUND,
+          ]),
+          409: errorWith('Conflict', [
+            ERROR_CODES.EVSE_IN_USE,
+            ERROR_CODES.RESERVATION_BUFFER_ACTIVE,
+            ERROR_CODES.MAINTENANCE_ACTIVE,
+          ]),
+          502: errorWith('Station rejected', [ERROR_CODES.STATION_REJECTED]),
+          504: errorWith('Station did not respond within timeout', [ERROR_CODES.STATION_TIMEOUT]),
+        },
+      },
+      config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      const params = request.params as z.infer<typeof chargerConfigParams>;
+      const body = request.body as z.infer<typeof guestStartBody>;
+
+      // Find station
+      const [station] = await db
+        .select({
+          id: chargingStations.id,
+          stationId: chargingStations.stationId,
+          siteId: chargingStations.siteId,
+          isOnline: chargingStations.isOnline,
+          ocppProtocol: chargingStations.ocppProtocol,
+          availability: chargingStations.availability,
+          onboardingStatus: chargingStations.onboardingStatus,
+        })
+        .from(chargingStations)
+        .where(eq(chargingStations.stationId, params.stationId));
+
+      if (station == null) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+
+      const guestActiveMaintenance = await getActiveMaintenanceForStation(station.id);
+      if (guestActiveMaintenance != null) {
+        await reply.status(409).send({
+          error: 'Site is currently under maintenance',
+          code: 'MAINTENANCE_ACTIVE',
+          plannedEndAt: guestActiveMaintenance.plannedEndAt.toISOString(),
+        });
+        return;
+      }
+
+      if (!(await checkStationOnboarded(station, reply))) return;
+
+      if (!station.isOnline) {
+        await reply.status(400).send({ error: 'Station is offline', code: 'STATION_OFFLINE' });
+        return;
+      }
+
+      // Check EVSE availability
+      const [evse] = await db
+        .select({ id: evses.id })
+        .from(evses)
+        .where(and(eq(evses.stationId, station.id), eq(evses.evseId, params.evseId)));
+
+      if (evse == null) {
+        await reply.status(404).send({ error: 'EVSE not found', code: 'EVSE_NOT_FOUND' });
+        return;
+      }
+
+      const [connector] = await db
+        .select({ status: connectors.status })
+        .from(connectors)
+        .where(eq(connectors.evseId, evse.id))
+        .limit(1);
+
+      // Reservation gate: guest checkout is never allowed against an EVSE
+      // with an active reservation, regardless of connector status. The
+      // connector flips to `preparing` / `occupied` when the holder plugs
+      // in -- without this check a guest could race the holder and start
+      // a paid session against the holder&#39;s plug.
+      const [activeReservation] = await db
+        .select({ id: reservations.id })
+        .from(reservations)
+        .where(
+          and(
+            eq(reservations.stationId, station.id),
+            or(eq(reservations.evseId, evse.id), sql`${reservations.evseId} IS NULL`),
+            or(eq(reservations.status, 'active'), eq(reservations.status, 'scheduled')),
+            // Window-current only: a scheduled reservation for the future must
+            // not block guest checkout today. Captures the worker-activation-lag
+            // window where status is still 'scheduled' past startsAt.
+            sql`COALESCE(${reservations.startsAt}, ${reservations.createdAt}) <= NOW()`,
+            sql`${reservations.expiresAt} > NOW()`,
+          ),
+        )
+        .limit(1);
+      if (activeReservation != null) {
+        await reply.status(403).send({
+          error: 'Connector is reserved',
+          code: 'CONNECTOR_RESERVED',
+        });
+        return;
+      }
+
+      // 'finishing' (OCPP 1.6) means cable is still plugged after a previous
+      // stop; real stations accept a new RemoteStart from this state. The
+      // OCPP 2.1 equivalent is 'occupied' which is already in the set.
+      const startableStatuses = ['available', 'occupied', 'preparing', 'ev_connected', 'finishing'];
+      if (connector != null && !startableStatuses.includes(connector.status)) {
+        await reply.status(400).send({
+          error: 'Connector is not available for charging',
+          code: 'CONNECTOR_NOT_AVAILABLE',
+        });
+        return;
+      }
+
+      // Defense-in-depth: refuse start if an active session already exists on this EVSE,
+      // even when the connector status reads 'occupied' or 'available'. Connector status
+      // can be momentarily out of sync with the chargingState (e.g. after a manual
+      // StatusNotification refresh during a transaction), and we must never allow two
+      // concurrent sessions on the same EVSE.
+      const [evseActiveSession] = await db
+        .select({ id: chargingSessions.id })
+        .from(chargingSessions)
+        .where(and(eq(chargingSessions.evseId, evse.id), eq(chargingSessions.status, 'active')))
+        .limit(1);
+      if (evseActiveSession != null) {
+        await reply.status(409).send({
+          error: 'Another session is already active on this connector',
+          code: 'EVSE_IN_USE',
+        });
+        return;
+      }
+
+      // Block start if the EVSE has an upcoming reservation within the buffer window
+      const inBuffer = await isEvseInReservationBuffer(station.id, evse.id);
+      if (inBuffer) {
+        await reply.status(409).send({
+          error: 'This connector has an upcoming reservation and cannot start a new session',
+          code: 'RESERVATION_BUFFER_ACTIVE',
+        });
+        return;
+      }
+
+      // Check if charging is free. Free-vend wins over the tariff lookup:
+      // event-projections skips the payment gate for free-vend sites, so
+      // requiring a payment method here would block guests from starting at
+      // a free-vend site that happens to have a paid tariff assigned.
+      const [siteFreeVend] = await db
+        .select({ freeVendEnabled: sites.freeVendEnabled })
+        .from(chargingStations)
+        .leftJoin(sites, eq(chargingStations.siteId, sites.id))
+        .where(eq(chargingStations.id, station.id));
+      const tariff = await resolveTariff(station.id, null);
+      const chargingIsFree = siteFreeVend?.freeVendEnabled === true || isTariffFree(tariff);
+
+      // Generate session token. Capped at 20 chars to fit OCPP 1.6 idTag
+      // maxLength constraint. 10 bytes = 20 hex chars = 80 bits of entropy,
+      // plenty for a 15-minute single-use token.
+      const sessionToken = crypto.randomBytes(10).toString('hex');
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+
+      // Hoisted so the rollback block at the end can cancel the pre-auth if
+      // the station never acks RequestStartTransaction.
+      let paymentIntentId: string | null = null;
+      let stripeForRollback: Stripe | null = null;
+
+      if (chargingIsFree) {
+        // Free charging: skip payment, insert guest session directly
+        await db.insert(guestSessions).values({
+          stationOcppId: station.stationId,
+          evseId: params.evseId,
+          guestEmail: body.guestEmail ?? '',
+          status: 'payment_authorized',
+          sessionToken,
+          expiresAt,
+        });
+      } else {
+        // Paid charging: require payment method and email
+        if (body.paymentMethodId == null) {
+          await reply.status(400).send({
+            error: 'Payment method required',
+            code: 'PAYMENT_METHOD_REQUIRED',
+          });
+          return;
+        }
+        if (body.guestEmail == null) {
+          await reply.status(400).send({
+            error: 'Email required for paid charging',
+            code: 'EMAIL_REQUIRED',
+          });
+          return;
+        }
+
+        // Get Stripe config
+        const config = await getStripeConfig(station.siteId ?? null);
+        if (config == null) {
+          await reply.status(400).send({
+            error: 'Payment not configured for this station',
+            code: 'PAYMENT_NOT_CONFIGURED',
+          });
+          return;
+        }
+
+        // Create PaymentIntent with manual capture (guest pays with provided payment method)
+        let paymentIntent;
+        try {
+          const piParams: Stripe.PaymentIntentCreateParams = {
+            amount: config.preAuthAmountCents,
+            currency: config.currency.toLowerCase(),
+            payment_method: body.paymentMethodId,
+            capture_method: 'manual',
+            confirm: true,
+            automatic_payment_methods: {
+              enabled: true,
+              allow_redirects: 'never',
+            },
+            receipt_email: body.guestEmail,
+          };
+
+          if (config.connectedAccountId != null) {
+            piParams.on_behalf_of = config.connectedAccountId;
+            piParams.transfer_data = { destination: config.connectedAccountId };
+            if (config.platformFeePercent > 0) {
+              piParams.application_fee_amount = Math.round(
+                (config.preAuthAmountCents * config.platformFeePercent) / 100,
+              );
+            }
+          }
+
+          paymentIntent = await config.stripe.paymentIntents.create(piParams, {
+            idempotencyKey: `guest_preauth_${sessionToken}`,
+          });
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Payment failed';
+          await reply.status(400).send({ error: message, code: 'PAYMENT_FAILED' });
+          return;
+        }
+
+        paymentIntentId = paymentIntent.id;
+        stripeForRollback = config.stripe;
+
+        // Insert guest session with payment. If the DB write fails (FK
+        // violation, deadlock, network blip) we must cancel the Stripe
+        // pre-auth before bailing - otherwise the card is held against a
+        // session that doesn't exist anywhere in our system until the
+        // natural 7-day Stripe expiry releases it.
+        try {
+          await db.insert(guestSessions).values({
+            stationOcppId: station.stationId,
+            evseId: params.evseId,
+            stripePaymentIntentId: paymentIntent.id,
+            guestEmail: body.guestEmail,
+            preAuthAmountCents: config.preAuthAmountCents,
+            status: 'payment_authorized',
+            sessionToken,
+            expiresAt,
+          });
+        } catch (err: unknown) {
+          request.log.error(
+            { err, paymentIntentId, sessionToken },
+            'guest_sessions insert failed after PaymentIntent created; cancelling Stripe hold',
+          );
+          try {
+            await config.stripe.paymentIntents.cancel(paymentIntent.id);
+          } catch (cancelErr: unknown) {
+            request.log.warn(
+              { err: cancelErr, paymentIntentId },
+              'Failed to cancel guest PaymentIntent after DB insert failure',
+            );
+          }
+          // Re-throw so the global error handler maps it to 500 INTERNAL_ERROR
+          // - we explicitly cancelled the Stripe hold above so the cardholder
+          // is not stranded with an orphaned pre-auth.
+          throw err;
+        }
+      }
+
+      // Send RequestStartTransaction and wait for the station to ack so we can
+      // surface failures (offline station, dropped command) before navigating
+      // the guest into the session-monitoring page.
+      const cmdResult = await sendOcppCommandAndWait(
+        station.stationId,
+        'RequestStartTransaction',
+        {
+          evseId: params.evseId,
+          remoteStartId: Math.floor(Math.random() * 2_147_483_647),
+          idToken: { idToken: sessionToken, type: 'Central' },
+        },
+        station.ocppProtocol ?? undefined,
+      );
+
+      const cmdStatus = cmdResult.response?.['status'] as string | undefined;
+      const stationRejected = cmdResult.error == null && cmdStatus !== 'Accepted';
+
+      if (cmdResult.error != null || stationRejected) {
+        // Roll back the guest_sessions row and cancel the Stripe pre-auth so
+        // the guest's card isn't held against a session that never started.
+        await db.delete(guestSessions).where(eq(guestSessions.sessionToken, sessionToken));
+
+        if (paymentIntentId != null && stripeForRollback != null) {
+          try {
+            await stripeForRollback.paymentIntents.cancel(paymentIntentId);
+          } catch (err: unknown) {
+            request.log.warn(
+              { err, paymentIntentId },
+              'Failed to cancel guest PaymentIntent after start failure',
+            );
+          }
+        }
+
+        if (cmdResult.error != null) {
+          await reply
+            .status(504)
+            .send({ error: 'Station did not respond', code: 'STATION_TIMEOUT' });
+          return;
+        }
+        await reply.status(502).send({
+          error: `Station rejected start: ${cmdStatus ?? 'Unknown'}`,
+          code: 'STATION_REJECTED',
+        });
+        return;
+      }
+
+      return { sessionToken };
+    },
+  );
+
+  app.get(
+    '/portal/guest/status/:sessionToken',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Get the status of a guest charging session',
+        operationId: 'portalGuestGetSessionStatus',
+        security: [],
+        params: zodSchema(sessionTokenParams),
+        response: {
+          200: itemResponse(guestStatusResponse),
+          404: errorWith('Session not found', [ERROR_CODES.SESSION_NOT_FOUND]),
+          429: errorWith('Rate limited', [ERROR_CODES.RATE_LIMITED]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const clientIp = request.ip;
+      if (isGuestSessionRateLimited(clientIp)) {
+        await reply.status(429).send({ error: 'Too many requests', code: 'RATE_LIMITED' });
+        return;
+      }
+
+      const { sessionToken } = request.params as z.infer<typeof sessionTokenParams>;
+
+      const [guest] = await db
+        .select()
+        .from(guestSessions)
+        .where(eq(guestSessions.sessionToken, sessionToken));
+
+      if (guest == null) {
+        await reply.status(404).send({ error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+        return;
+      }
+
+      // Look up isSimulator on the parent station so the portal can show
+      // simulator-specific instructions in confirmation dialogs.
+      const [parentStation] = await db
+        .select({ isSimulator: chargingStations.isSimulator })
+        .from(chargingStations)
+        .where(eq(chargingStations.stationId, guest.stationOcppId));
+
+      const result: Record<string, unknown> = {
+        status: guest.status,
+        stationOcppId: guest.stationOcppId,
+        evseId: guest.evseId,
+        isSimulator: parentStation?.isSimulator ?? false,
+      };
+
+      // If we have a linked charging session, include live data
+      if (guest.chargingSessionId != null) {
+        const [session] = await db
+          .select({
+            energyDeliveredWh: chargingSessions.energyDeliveredWh,
+            currentCostCents: chargingSessions.currentCostCents,
+            finalCostCents: chargingSessions.finalCostCents,
+            currency: chargingSessions.currency,
+            startedAt: chargingSessions.startedAt,
+            endedAt: chargingSessions.endedAt,
+            idleStartedAt: chargingSessions.idleStartedAt,
+          })
+          .from(chargingSessions)
+          .where(eq(chargingSessions.id, guest.chargingSessionId));
+
+        if (session != null) {
+          result['energyDeliveredWh'] = session.energyDeliveredWh;
+          result['currentCostCents'] = session.currentCostCents;
+          result['finalCostCents'] = session.finalCostCents;
+          result['currency'] = session.currency;
+          result['startedAt'] = session.startedAt;
+          result['endedAt'] = session.endedAt;
+          result['idleStartedAt'] = session.idleStartedAt;
+        }
+
+        // Include failure reason from payment record if present
+        if (guest.status === 'failed') {
+          const [payment] = await db
+            .select({ failureReason: paymentRecords.failureReason })
+            .from(paymentRecords)
+            .where(eq(paymentRecords.sessionId, guest.chargingSessionId));
+          if (payment?.failureReason != null) {
+            result['failureReason'] = payment.failureReason;
+          }
+        }
+      }
+
+      return result;
+    },
+  );
+
+  app.post(
+    '/portal/guest/stop/:sessionToken',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Stop a guest charging session',
+        description:
+          'Fire-and-forget RequestStopTransaction dispatched via pub/sub for the guest session linked to the supplied sessionToken. The portal polls /status to detect the actual stop. Rate limited 10/min. Returns 400 if the session is not in charging state.',
+        operationId: 'portalGuestStopCharging',
+        security: [],
+        params: zodSchema(sessionTokenParams),
+        response: {
+          200: successResponse,
+          400: errorWith('Bad request', [
+            ERROR_CODES.NOT_CHARGING,
+            ERROR_CODES.NO_CHARGING_SESSION,
+            ERROR_CODES.SESSION_NOT_FOUND,
+          ]),
+          404: errorWith('Session not found', [ERROR_CODES.SESSION_NOT_FOUND]),
+        },
+      },
+      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      const { sessionToken } = request.params as z.infer<typeof sessionTokenParams>;
+
+      const [guest] = await db
+        .select()
+        .from(guestSessions)
+        .where(eq(guestSessions.sessionToken, sessionToken));
+
+      if (guest == null) {
+        await reply.status(404).send({ error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+        return;
+      }
+
+      if (guest.status !== 'charging') {
+        await reply.status(400).send({
+          error: 'Session is not currently charging',
+          code: 'NOT_CHARGING',
+        });
+        return;
+      }
+
+      if (guest.chargingSessionId == null) {
+        await reply.status(400).send({
+          error: 'No linked charging session',
+          code: 'NO_CHARGING_SESSION',
+        });
+        return;
+      }
+
+      // Get the transaction ID for the stop command
+      const [session] = await db
+        .select({ transactionId: chargingSessions.transactionId })
+        .from(chargingSessions)
+        .where(eq(chargingSessions.id, guest.chargingSessionId));
+
+      if (session == null) {
+        await reply.status(400).send({
+          error: 'Charging session not found',
+          code: 'SESSION_NOT_FOUND',
+        });
+        return;
+      }
+
+      // Send RequestStopTransaction via pg_notify
+      const commandId = crypto.randomUUID();
+      const notification = JSON.stringify({
+        commandId,
+        stationId: guest.stationOcppId,
+        action: 'RequestStopTransaction',
+        payload: {
+          transactionId: session.transactionId,
+        },
+      });
+
+      await getPubSub().publish('ocpp_commands', notification);
+
+      return { success: true };
+    },
+  );
+
+  app.get(
+    '/portal/guest/power-history/:sessionToken',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Get power history for a guest charging session',
+        operationId: 'portalGuestGetPowerHistory',
+        security: [],
+        params: zodSchema(sessionTokenParams),
+        response: {
+          200: itemResponse(
+            z
+              .object({
+                data: z
+                  .array(guestPowerHistoryItem)
+                  .describe('Time-ordered power samples for the guest session'),
+              })
+              .passthrough(),
+          ),
+          404: errorWith('Session not found', [ERROR_CODES.SESSION_NOT_FOUND]),
+          429: errorWith('Rate limited', [ERROR_CODES.RATE_LIMITED]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const clientIp = request.ip;
+      if (isGuestSessionRateLimited(clientIp)) {
+        await reply.status(429).send({ error: 'Too many requests', code: 'RATE_LIMITED' });
+        return;
+      }
+
+      const { sessionToken } = request.params as z.infer<typeof sessionTokenParams>;
+
+      const [guest] = await db
+        .select({ chargingSessionId: guestSessions.chargingSessionId })
+        .from(guestSessions)
+        .where(eq(guestSessions.sessionToken, sessionToken));
+
+      if (guest == null) {
+        await reply.status(404).send({ error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+        return;
+      }
+
+      if (guest.chargingSessionId == null) {
+        return { data: [] };
+      }
+
+      const rows = await db
+        .select({
+          timestamp: meterValues.timestamp,
+          powerW: sql<number>`${meterValues.value}::double precision`,
+        })
+        .from(meterValues)
+        .where(
+          and(
+            eq(meterValues.sessionId, guest.chargingSessionId),
+            eq(meterValues.measurand, 'Power.Active.Import'),
+          ),
+        )
+        .orderBy(asc(meterValues.timestamp));
+
+      return { data: rows };
+    },
+  );
+
+  app.get(
+    '/portal/guest/energy-history/:sessionToken',
+    {
+      schema: {
+        tags: ['Portal Guest'],
+        summary: 'Get energy history for a guest charging session',
+        operationId: 'portalGuestGetEnergyHistory',
+        security: [],
+        params: zodSchema(sessionTokenParams),
+        response: {
+          200: itemResponse(
+            z
+              .object({
+                data: z
+                  .array(guestEnergyHistoryItem)
+                  .describe('Time-ordered cumulative energy samples for the guest session'),
+              })
+              .passthrough(),
+          ),
+          404: errorWith('Session not found', [ERROR_CODES.SESSION_NOT_FOUND]),
+          429: errorWith('Rate limited', [ERROR_CODES.RATE_LIMITED]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const clientIp = request.ip;
+      if (isGuestSessionRateLimited(clientIp)) {
+        await reply.status(429).send({ error: 'Too many requests', code: 'RATE_LIMITED' });
+        return;
+      }
+
+      const { sessionToken } = request.params as z.infer<typeof sessionTokenParams>;
+
+      const [guest] = await db
+        .select({ chargingSessionId: guestSessions.chargingSessionId })
+        .from(guestSessions)
+        .where(eq(guestSessions.sessionToken, sessionToken));
+
+      if (guest == null) {
+        await reply.status(404).send({ error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+        return;
+      }
+
+      if (guest.chargingSessionId == null) {
+        return { data: [] };
+      }
+
+      const [session] = await db
+        .select({ meterStart: chargingSessions.meterStart })
+        .from(chargingSessions)
+        .where(eq(chargingSessions.id, guest.chargingSessionId));
+
+      const meterStart = session?.meterStart ?? 0;
+
+      const rows = await db
+        .select({
+          timestamp: meterValues.timestamp,
+          energyWh: sql<number>`(${meterValues.value}::double precision - ${meterStart})`,
+        })
+        .from(meterValues)
+        .where(
+          and(
+            eq(meterValues.sessionId, guest.chargingSessionId),
+            eq(meterValues.measurand, 'Energy.Active.Import.Register'),
+          ),
+        )
+        .orderBy(asc(meterValues.timestamp));
+
+      return { data: rows };
+    },
+  );
+}

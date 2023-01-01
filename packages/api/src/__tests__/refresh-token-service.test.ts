@@ -1,0 +1,333 @@
+// Copyright (c) 2024-2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+let dbResults: unknown[][] = [];
+let dbCallIndex = 0;
+
+function setupDbResults(...results: unknown[][]) {
+  dbResults = results;
+  dbCallIndex = 0;
+}
+
+function makeChain() {
+  const chain: Record<string, unknown> = {};
+  const methods = [
+    'select',
+    'from',
+    'where',
+    'orderBy',
+    'limit',
+    'offset',
+    'innerJoin',
+    'leftJoin',
+    'groupBy',
+    'values',
+    'returning',
+    'set',
+    'onConflictDoUpdate',
+    'delete',
+  ];
+  for (const m of methods) {
+    chain[m] = vi.fn(() => chain);
+  }
+  let awaited = false;
+  chain['then'] = (onFulfilled?: (v: unknown) => unknown, onRejected?: (r: unknown) => unknown) => {
+    if (!awaited) {
+      awaited = true;
+      const result = dbResults[dbCallIndex] ?? [];
+      dbCallIndex++;
+      return Promise.resolve(result).then(onFulfilled, onRejected);
+    }
+    return Promise.resolve([]).then(onFulfilled, onRejected);
+  };
+  chain['catch'] = (onRejected?: (r: unknown) => unknown) => Promise.resolve([]).catch(onRejected);
+  return chain;
+}
+
+vi.mock('@evtivity/database', () => ({
+  db: {
+    select: vi.fn(() => makeChain()),
+    insert: vi.fn(() => makeChain()),
+    update: vi.fn(() => makeChain()),
+    delete: vi.fn(() => makeChain()),
+  },
+  refreshTokens: {
+    id: 'id',
+    userId: 'userId',
+    driverId: 'driverId',
+    tokenHash: 'tokenHash',
+    type: 'type',
+    expiresAt: 'expiresAt',
+    revokedAt: 'revokedAt',
+    createdAt: 'createdAt',
+  },
+}));
+
+vi.mock('drizzle-orm', () => ({
+  eq: vi.fn((_col: unknown, val: unknown) => ({ type: 'eq', val })),
+  and: vi.fn((...args: unknown[]) => ({ type: 'and', args })),
+  isNull: vi.fn((col: unknown) => ({ type: 'isNull', col })),
+}));
+
+import {
+  createRefreshToken,
+  validateAndRotateRefreshToken,
+  revokeRefreshToken,
+  revokeAllUserRefreshTokens,
+  revokeAllDriverRefreshTokens,
+  revokeAllUserSessions,
+} from '../services/refresh-token.service.js';
+import { db } from '@evtivity/database';
+
+beforeEach(() => {
+  dbResults = [];
+  dbCallIndex = 0;
+  vi.clearAllMocks();
+});
+
+describe('createRefreshToken', () => {
+  it('returns rawToken and expiresAt approximately 30 days out', async () => {
+    setupDbResults([]);
+
+    const before = Date.now();
+    const result = await createRefreshToken({ userId: 'usr_abc123' });
+    const after = Date.now();
+
+    expect(result.rawToken).toBeDefined();
+    expect(result.rawToken).toHaveLength(64); // 32 bytes -> 64 hex chars
+    expect(result.expiresAt).toBeInstanceOf(Date);
+
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+    expect(result.expiresAt.getTime()).toBeGreaterThanOrEqual(before + thirtyDaysMs);
+    expect(result.expiresAt.getTime()).toBeLessThanOrEqual(after + thirtyDaysMs);
+
+    expect(db.insert).toHaveBeenCalled();
+  });
+
+  it('creates a token for a driver', async () => {
+    setupDbResults([]);
+
+    const result = await createRefreshToken({ driverId: 'drv_xyz789' });
+
+    expect(result.rawToken).toHaveLength(64);
+    expect(db.insert).toHaveBeenCalled();
+  });
+});
+
+describe('validateAndRotateRefreshToken', () => {
+  it('returns userId/driverId and revokes old token for a valid token', async () => {
+    const futureDate = new Date(Date.now() + 1000 * 60 * 60 * 24);
+    const row = {
+      id: 42,
+      userId: 'usr_abc123',
+      driverId: null,
+      tokenHash: 'somehash',
+      type: 'session',
+      expiresAt: futureDate,
+      revokedAt: null,
+      createdAt: new Date(),
+    };
+    // SELECT returns the row, then the atomic CAS UPDATE returns
+    // [{ id: 42 }] to signal the rotation won the race (only proceeds when
+    // revoked_at WAS NULL at update time).
+    setupDbResults([row], [{ id: 42 }]);
+
+    const result = await validateAndRotateRefreshToken('raw-token-value');
+
+    expect(result).toEqual({
+      userId: 'usr_abc123',
+      driverId: null,
+      tokenId: 42,
+    });
+    expect(db.update).toHaveBeenCalled();
+  });
+
+  it('returns null and revokes an expired token', async () => {
+    const pastDate = new Date(Date.now() - 1000 * 60);
+    const row = {
+      id: 10,
+      userId: 'usr_abc123',
+      driverId: null,
+      tokenHash: 'somehash',
+      type: 'session',
+      expiresAt: pastDate,
+      revokedAt: null,
+      createdAt: new Date(),
+    };
+    setupDbResults([row], []);
+
+    const result = await validateAndRotateRefreshToken('expired-token');
+
+    expect(result).toBeNull();
+    expect(db.update).toHaveBeenCalled();
+  });
+
+  it('returns null for a revoked token (not found by query)', async () => {
+    // The query filters by isNull(revokedAt), so a revoked token returns empty
+    setupDbResults([]);
+
+    const result = await validateAndRotateRefreshToken('revoked-token');
+
+    expect(result).toBeNull();
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('returns null for a non-existent token', async () => {
+    setupDbResults([]);
+
+    const result = await validateAndRotateRefreshToken('nonexistent-token');
+
+    expect(result).toBeNull();
+  });
+
+  it('returns null when the atomic rotation loses the race (returning() empty)', async () => {
+    // Two concurrent callers race on the same valid token. The SELECT
+    // succeeds for both because the row was unrevoked when read. The
+    // CAS UPDATE (WHERE id = X AND revoked_at IS NULL) only the first
+    // caller succeeds; the second sees zero rows in returning() and must
+    // be rejected as if the token were already revoked.
+    const futureDate = new Date(Date.now() + 1000 * 60 * 60 * 24);
+    const row = {
+      id: 7,
+      userId: 'usr_abc123',
+      driverId: null,
+      tokenHash: 'somehash',
+      type: 'session',
+      expiresAt: futureDate,
+      revokedAt: null,
+      createdAt: new Date(),
+    };
+    setupDbResults([row], []);
+
+    const result = await validateAndRotateRefreshToken('replayed-token');
+
+    expect(result).toBeNull();
+  });
+
+  it('accepts a token with null expiresAt (non-expiring)', async () => {
+    const row = {
+      id: 99,
+      userId: null,
+      driverId: 'drv_xyz789',
+      tokenHash: 'somehash',
+      type: 'api_key',
+      expiresAt: null,
+      revokedAt: null,
+      createdAt: new Date(),
+    };
+    // Same as the valid-token case: SELECT then atomic CAS returning the
+    // revoked row id signals the rotation won.
+    setupDbResults([row], [{ id: 99 }]);
+
+    const result = await validateAndRotateRefreshToken('non-expiring-token');
+
+    expect(result).toEqual({
+      userId: null,
+      driverId: 'drv_xyz789',
+      tokenId: 99,
+    });
+  });
+
+  it('returns null without theft-revocation for a token revoked inside the grace window', async () => {
+    // Revoked 5s ago (< 30s grace) -> legitimate concurrent rotation.
+    const row = {
+      id: 11,
+      userId: 'usr_abc123',
+      driverId: null,
+      tokenHash: 'somehash',
+      type: 'session',
+      expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+      revokedAt: new Date(Date.now() - 5_000),
+      createdAt: new Date(),
+    };
+    setupDbResults([row]);
+
+    const result = await validateAndRotateRefreshToken('recently-rotated-token');
+
+    expect(result).toBeNull();
+    // No mass-revocation: the grace window swallows the replay silently.
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('revokes all user sessions when a token revoked outside the grace window is replayed', async () => {
+    // Revoked 60s ago (> 30s grace) -> treat as theft, revoke every session.
+    const row = {
+      id: 12,
+      userId: 'usr_theft',
+      driverId: null,
+      tokenHash: 'somehash',
+      type: 'session',
+      expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+      revokedAt: new Date(Date.now() - 60_000),
+      createdAt: new Date(),
+    };
+    setupDbResults([row], []);
+
+    const result = await validateAndRotateRefreshToken('stolen-token');
+
+    expect(result).toBeNull();
+    // revokeAllUserSessions fired its single mass-revocation UPDATE.
+    expect(db.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('revokes all driver tokens when a driver token is replayed outside the grace window', async () => {
+    const row = {
+      id: 13,
+      userId: null,
+      driverId: 'drv_theft',
+      tokenHash: 'somehash',
+      type: 'session',
+      expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+      revokedAt: new Date(Date.now() - 60_000),
+      createdAt: new Date(),
+    };
+    setupDbResults([row], []);
+
+    const result = await validateAndRotateRefreshToken('stolen-driver-token');
+
+    expect(result).toBeNull();
+    expect(db.update).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('revokeAllUserSessions', () => {
+  it('revokes only session-type tokens for a user', async () => {
+    setupDbResults([]);
+
+    await revokeAllUserSessions('usr_abc123');
+
+    expect(db.update).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('revokeRefreshToken', () => {
+  it('revokes a token by raw value', async () => {
+    setupDbResults([]);
+
+    await revokeRefreshToken('some-raw-token');
+
+    expect(db.update).toHaveBeenCalled();
+  });
+});
+
+describe('revokeAllUserRefreshTokens', () => {
+  it('revokes all tokens for a user', async () => {
+    setupDbResults([]);
+
+    await revokeAllUserRefreshTokens('usr_abc123');
+
+    expect(db.update).toHaveBeenCalled();
+  });
+});
+
+describe('revokeAllDriverRefreshTokens', () => {
+  it('revokes all tokens for a driver', async () => {
+    setupDbResults([]);
+
+    await revokeAllDriverRefreshTokens('drv_xyz789');
+
+    expect(db.update).toHaveBeenCalled();
+  });
+});

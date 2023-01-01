@@ -1,0 +1,41 @@
+{
+  "name": "@evtivity/database",
+  "version": "0.1.18",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./src/index.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./src/*": "./src/*"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "generate": "node --import tsx ../../node_modules/drizzle-kit/bin.cjs generate && node ../../scripts/check-migrations.mjs --fix-last",
+    "migrate": "node ../../scripts/run-migrations.mjs && node ../../scripts/verify-migrations-applied.mjs && node --import=tsx/esm src/sync-admin-permissions.ts",
+    "seed": "node --env-file-if-exists=../../.env --import=tsx/esm src/seed.ts",
+    "seed:admin": "node --import=tsx/esm src/seed-admin.ts",
+    "seed:driver": "node --import=tsx/esm src/seed-driver.ts",
+    "seed:dev": "node --env-file-if-exists=../../.env --import=tsx/esm src/seed-dev-stations.ts",
+    "studio": "node --import tsx ../../node_modules/drizzle-kit/bin.cjs studio",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "argon2": "^0.44.0",
+    "drizzle-orm": "^0.45.2",
+    "nanoid": "^3.3.11",
+    "postgres": "^3.4.5",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.2.3",
+    "drizzle-kit": "^0.31.10",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.8"
+  }
+}

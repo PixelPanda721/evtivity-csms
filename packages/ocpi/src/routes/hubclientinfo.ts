@@ -1,0 +1,149 @@
+// Copyright (c) 2024-2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import type { FastifyInstance } from 'fastify';
+import { eq, and } from 'drizzle-orm';
+import type { InferInsertModel } from 'drizzle-orm';
+import { db, ocpiPartners } from '@evtivity/database';
+import { ocpiSuccess, ocpiError, OcpiStatusCode } from '../lib/ocpi-response.js';
+import { ocpiAuthenticate } from '../middleware/ocpi-auth.js';
+import type { OcpiVersion } from '../types/ocpi.js';
+
+interface HubClientInfo {
+  party_id: string;
+  country_code: string;
+  role: string[];
+  status: 'CONNECTED' | 'OFFLINE' | 'PLANNED' | 'SUSPENDED';
+  last_updated: string;
+}
+
+function mapPartnerStatus(status: string): 'CONNECTED' | 'OFFLINE' | 'PLANNED' | 'SUSPENDED' {
+  switch (status) {
+    case 'connected':
+      return 'CONNECTED';
+    case 'suspended':
+      return 'SUSPENDED';
+    case 'pending':
+      return 'PLANNED';
+    case 'disconnected':
+      return 'OFFLINE';
+    default:
+      return 'OFFLINE';
+  }
+}
+
+function registerHubClientInfoRoutes(app: FastifyInstance, version: OcpiVersion): void {
+  const prefix = `/ocpi/${version}/hubclientinfo`;
+
+  // GET /ocpi/{version}/hubclientinfo - list connected partners
+  app.get(prefix, { onRequest: [ocpiAuthenticate] }, async () => {
+    const partners = await db
+      .select({
+        countryCode: ocpiPartners.countryCode,
+        partyId: ocpiPartners.partyId,
+        roles: ocpiPartners.roles,
+        status: ocpiPartners.status,
+        updatedAt: ocpiPartners.updatedAt,
+      })
+      .from(ocpiPartners);
+
+    // `ocpi_partners.roles` is a JSONB array of OcpiCredentialRole objects
+    // ({ role, party_id, country_code, business_details }). HubClientInfo's
+    // `role` field is a list of role-name strings ("CPO" / "EMSP" / ...).
+    // The earlier cast `as string[]` left full role objects in the response,
+    // which serialize as `[object Object]`-style garbage on the wire.
+    const data: HubClientInfo[] = partners.map((p) => {
+      const roleArr = Array.isArray(p.roles)
+        ? (p.roles as unknown[])
+            .map((r) => {
+              if (r == null || typeof r !== 'object') return null;
+              const role = (r as { role?: unknown }).role;
+              return typeof role === 'string' ? role : null;
+            })
+            .filter((r): r is string => r != null)
+        : [];
+      return {
+        party_id: p.partyId,
+        country_code: p.countryCode,
+        role: roleArr.length > 0 ? roleArr : ['CPO'],
+        status: mapPartnerStatus(p.status),
+        last_updated: p.updatedAt.toISOString(),
+      };
+    });
+
+    return ocpiSuccess(data);
+  });
+
+  // PUT /ocpi/{version}/hubclientinfo/:country_code/:party_id - receive partner status from hub
+  app.put(
+    `${prefix}/:country_code/:party_id`,
+    { onRequest: [ocpiAuthenticate] },
+    async (request, reply) => {
+      const { country_code, party_id } = request.params as {
+        country_code: string;
+        party_id: string;
+      };
+
+      // Defense in depth: an OCPI partner may only PUT its OWN HubClientInfo
+      // row. Without this check, any authenticated partner can PUT
+      // /hubclientinfo/{otherCountry}/{otherParty} and mark a competing
+      // partner as offline / suspended, breaking roaming routing. The OCPI
+      // spec reserves cross-partner updates for the hub itself; EVtivity
+      // does not currently distinguish hub-mode tokens, so the tightest
+      // correct behavior is "you can only PUT your own row".
+      const authenticated = request.ocpiPartner;
+      if (
+        authenticated == null ||
+        authenticated.countryCode !== country_code ||
+        authenticated.partyId !== party_id
+      ) {
+        await reply
+          .status(403)
+          .send(
+            ocpiError(
+              OcpiStatusCode.CLIENT_ERROR,
+              'Cannot update HubClientInfo for another partner',
+            ),
+          );
+        return;
+      }
+
+      const body = request.body as HubClientInfo | null;
+      if (body == null || typeof body.status !== 'string') {
+        await reply
+          .status(400)
+          .send(ocpiError(OcpiStatusCode.CLIENT_INVALID_PARAMS, 'Invalid HubClientInfo object'));
+        return;
+      }
+
+      // Update partner status if we know them
+      const [partner] = await db
+        .select({ id: ocpiPartners.id })
+        .from(ocpiPartners)
+        .where(and(eq(ocpiPartners.countryCode, country_code), eq(ocpiPartners.partyId, party_id)))
+        .limit(1);
+
+      if (partner != null) {
+        type PartnerStatus = InferInsertModel<typeof ocpiPartners>['status'];
+        const statusMap: Record<string, PartnerStatus> = {
+          CONNECTED: 'connected',
+          OFFLINE: 'disconnected',
+          PLANNED: 'pending',
+          SUSPENDED: 'suspended',
+        };
+        const newStatus: PartnerStatus = statusMap[body.status] ?? 'disconnected';
+        await db
+          .update(ocpiPartners)
+          .set({ status: newStatus, updatedAt: new Date() })
+          .where(eq(ocpiPartners.id, partner.id));
+      }
+
+      return ocpiSuccess(null);
+    },
+  );
+}
+
+export function hubClientInfoRoutes(app: FastifyInstance): void {
+  registerHubClientInfoRoutes(app, '2.2.1');
+  registerHubClientInfoRoutes(app, '2.3.0');
+}

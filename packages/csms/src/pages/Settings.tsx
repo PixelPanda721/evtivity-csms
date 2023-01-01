@@ -1,0 +1,303 @@
+// Copyright (c) 2024-2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Info } from 'lucide-react';
+import { useTab } from '@/hooks/use-tab';
+import { useQuery } from '@tanstack/react-query';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Button } from '@/components/ui/button';
+import { SystemInfoDialog } from '@/components/SystemInfoDialog';
+import { api } from '@/lib/api';
+import { useQrIcon } from '@/hooks/use-qr-icon';
+import { useAuth, hasPermissionCheck } from '@/lib/auth';
+import { CompanySettings } from '@/components/settings/CompanySettings';
+import { MarketingSettings } from '@/components/settings/MarketingSettings';
+import { ContentSettings } from '@/components/settings/ContentSettings';
+import { NotificationSettings } from '@/components/settings/NotificationSettings';
+import { SustainabilitySettings } from '@/components/settings/SustainabilitySettings';
+import { PaymentSettings } from '@/components/settings/PaymentSettings';
+import { IntegrationsSettings } from '@/components/settings/IntegrationsSettings';
+import { SecurityRecaptchaSettings } from '@/components/settings/SecurityRecaptchaSettings';
+import { SecurityMfaSettings } from '@/components/settings/SecurityMfaSettings';
+import { SecuritySsoSettings } from '@/components/settings/SecuritySsoSettings';
+import { ApiKeysSettings } from '@/components/settings/ApiKeysSettings';
+import { AiSettings } from '@/components/settings/AiSettings';
+import { EntityHistoryTab } from '@/components/EntityHistoryTab';
+import { FirmwareCampaigns } from '@/pages/FirmwareCampaigns';
+import { ConfigTemplates } from '@/pages/ConfigTemplates';
+import { SmartChargingTemplates } from '@/pages/SmartChargingTemplates';
+import { Conformance } from '@/pages/Conformance';
+
+/** Maps tab value -> required permission */
+const TAB_PERMISSIONS: Record<string, string> = {
+  company: 'settings.system:read',
+  marketing: 'settings.system:read',
+  content: 'settings.system:read',
+  notification: 'settings.notification:read',
+  sustainability: 'settings.system:read',
+  payment: 'settings.payment:read',
+  integrations: 'settings.integrations:read',
+  security: 'settings.security:read',
+  apiKeys: 'settings.apiKeys:read',
+  firmware: 'settings.firmware:read',
+  configuration: 'settings.stationConfig:read',
+  'smart-charging': 'settings.smartCharging:read',
+  ai: 'settings.ai:read',
+  conformance: 'settings.conformance:read',
+  history: 'audit:read',
+};
+
+function formatSettingValue(value: unknown): string {
+  if (value === null || value === undefined) return '∅';
+  if (typeof value === 'string') {
+    if (value === '') return '""';
+    if (value === '<redacted>') return value;
+    return value.length > 60 ? `${value.slice(0, 60)}…` : value;
+  }
+  if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized.length > 60 ? `${serialized.slice(0, 60)}…` : serialized;
+  } catch {
+    return '[unserializable]';
+  }
+}
+
+export function Settings(): React.JSX.Element {
+  const { t } = useTranslation();
+  const permissions = useAuth((s) => s.permissions);
+  const [showSystemInfo, setShowSystemInfo] = useState(false);
+
+  const { data: settings } = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => api.get<Record<string, unknown>>('/v1/settings'),
+  });
+
+  const { data: securitySettings } = useQuery({
+    queryKey: ['security-settings'],
+    queryFn: () => api.get<Record<string, unknown>>('/v1/security/settings'),
+  });
+
+  const { svgDataUri } = useQrIcon();
+
+  const hasIcon = settings != null && typeof settings['qr_code_icon'] === 'string';
+
+  const visibleTabs = useMemo(() => {
+    return Object.entries(TAB_PERMISSIONS)
+      .filter(([, perm]) => hasPermissionCheck(permissions, perm))
+      .map(([tab]) => tab);
+  }, [permissions]);
+
+  const [securitySubTab, setSecuritySubTab] = useTab('recaptcha', 'sub');
+
+  const defaultTab = visibleTabs[0] ?? 'company';
+  const [activeTab, setActiveTab] = useTab(defaultTab, 'tab', ['sub']);
+
+  const tabVisible = (tab: string): boolean => visibleTabs.includes(tab);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-4 [&>*]:w-full sm:flex-row sm:items-start sm:justify-between sm:[&>*]:w-auto">
+        <div>
+          <h1 className="text-2xl md:text-3xl font-bold">{t('settings.title')}</h1>
+          <p className="text-sm text-muted-foreground">{t('settings.subtitle')}</p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setShowSystemInfo(true);
+          }}
+        >
+          <Info className="mr-2 h-4 w-4" />
+          {t('systemInfo.button')}
+        </Button>
+      </div>
+      <SystemInfoDialog open={showSystemInfo} onOpenChange={setShowSystemInfo} />
+
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
+        <TabsList>
+          {tabVisible('company') && (
+            <TabsTrigger value="company">{t('settings.companyInfo')}</TabsTrigger>
+          )}
+          {tabVisible('marketing') && (
+            <TabsTrigger value="marketing">{t('settings.marketing')}</TabsTrigger>
+          )}
+          {tabVisible('content') && (
+            <TabsTrigger value="content">{t('settings.content')}</TabsTrigger>
+          )}
+          {tabVisible('notification') && (
+            <TabsTrigger value="notification">{t('settings.notification')}</TabsTrigger>
+          )}
+          {tabVisible('sustainability') && (
+            <TabsTrigger value="sustainability">{t('settings.sustainability')}</TabsTrigger>
+          )}
+          {tabVisible('payment') && (
+            <TabsTrigger value="payment">{t('settings.payment')}</TabsTrigger>
+          )}
+          {tabVisible('integrations') && (
+            <TabsTrigger value="integrations">{t('settings.integrations')}</TabsTrigger>
+          )}
+          {tabVisible('security') && (
+            <TabsTrigger value="security">{t('settings.security')}</TabsTrigger>
+          )}
+          {tabVisible('apiKeys') && (
+            <TabsTrigger value="apiKeys">{t('settings.apiKeys')}</TabsTrigger>
+          )}
+          {tabVisible('firmware') && (
+            <TabsTrigger value="firmware">{t('settings.firmware')}</TabsTrigger>
+          )}
+          {tabVisible('configuration') && (
+            <TabsTrigger value="configuration">{t('settings.stationConfigurations')}</TabsTrigger>
+          )}
+          {tabVisible('smart-charging') && (
+            <TabsTrigger value="smart-charging">{t('settings.smartCharging')}</TabsTrigger>
+          )}
+          {tabVisible('ai') && <TabsTrigger value="ai">{t('settings.chatbotAi')}</TabsTrigger>}
+          {tabVisible('conformance') && (
+            <TabsTrigger value="conformance">{t('settings.conformance')}</TabsTrigger>
+          )}
+          {tabVisible('history') && <TabsTrigger value="history">{t('audit.history')}</TabsTrigger>}
+        </TabsList>
+
+        {tabVisible('company') && (
+          <TabsContent value="company">
+            <CompanySettings settings={settings} svgDataUri={svgDataUri} hasIcon={hasIcon} />
+          </TabsContent>
+        )}
+
+        {tabVisible('marketing') && (
+          <TabsContent value="marketing">
+            <MarketingSettings settings={settings} />
+          </TabsContent>
+        )}
+
+        {tabVisible('content') && (
+          <TabsContent value="content">
+            <ContentSettings />
+          </TabsContent>
+        )}
+
+        {tabVisible('notification') && (
+          <TabsContent value="notification">
+            <NotificationSettings settings={settings} />
+          </TabsContent>
+        )}
+
+        {tabVisible('sustainability') && (
+          <TabsContent value="sustainability">
+            <SustainabilitySettings settings={settings} />
+          </TabsContent>
+        )}
+
+        {tabVisible('payment') && (
+          <TabsContent value="payment">
+            <PaymentSettings settings={settings} />
+          </TabsContent>
+        )}
+
+        {tabVisible('integrations') && (
+          <TabsContent value="integrations">
+            <IntegrationsSettings settings={settings} />
+          </TabsContent>
+        )}
+
+        {tabVisible('security') && (
+          <TabsContent value="security">
+            <Tabs value={securitySubTab} onValueChange={setSecuritySubTab}>
+              <TabsList>
+                <TabsTrigger value="recaptcha">{t('settings.recaptcha')}</TabsTrigger>
+                <TabsTrigger value="mfa">{t('settings.mfa')}</TabsTrigger>
+                <TabsTrigger value="sso">{t('settings.sso')}</TabsTrigger>
+              </TabsList>
+              <TabsContent value="recaptcha" className="mt-4">
+                <SecurityRecaptchaSettings settings={securitySettings} />
+              </TabsContent>
+              <TabsContent value="mfa" className="mt-4">
+                <SecurityMfaSettings settings={securitySettings} />
+              </TabsContent>
+              <TabsContent value="sso" className="mt-4">
+                <SecuritySsoSettings settings={securitySettings} />
+              </TabsContent>
+            </Tabs>
+          </TabsContent>
+        )}
+
+        {tabVisible('apiKeys') && (
+          <TabsContent value="apiKeys">
+            <ApiKeysSettings />
+          </TabsContent>
+        )}
+
+        {tabVisible('firmware') && (
+          <TabsContent value="firmware">
+            <FirmwareCampaigns embedded />
+          </TabsContent>
+        )}
+
+        {tabVisible('configuration') && (
+          <TabsContent value="configuration">
+            <ConfigTemplates embedded />
+          </TabsContent>
+        )}
+
+        {tabVisible('smart-charging') && (
+          <TabsContent value="smart-charging">
+            <SmartChargingTemplates embedded />
+          </TabsContent>
+        )}
+
+        {tabVisible('ai') && (
+          <TabsContent value="ai">
+            <AiSettings settings={settings} />
+          </TabsContent>
+        )}
+
+        {tabVisible('conformance') && (
+          <TabsContent value="conformance">
+            <Conformance embedded />
+          </TabsContent>
+        )}
+
+        {tabVisible('history') && (
+          <TabsContent value="history">
+            <EntityHistoryTab
+              entityType="setting"
+              entityId={null}
+              extraColumns={[
+                {
+                  header: t('audit.settingKey'),
+                  className: 'text-sm font-medium',
+                  render: (row) => {
+                    const after = row.after as { key?: string } | null;
+                    const before = row.before as { key?: string } | null;
+                    return after?.key ?? before?.key ?? row.entityIdSnapshot;
+                  },
+                },
+                {
+                  header: t('audit.change'),
+                  className: 'text-xs',
+                  render: (row) => {
+                    const before = row.before as { value?: unknown } | null;
+                    const after = row.after as { value?: unknown } | null;
+                    return (
+                      <span className="font-mono">
+                        <span className="text-muted-foreground">
+                          {formatSettingValue(before?.value)}
+                        </span>
+                        <span className="mx-2 text-muted-foreground">{'→'}</span>
+                        <span>{formatSettingValue(after?.value)}</span>
+                      </span>
+                    );
+                  },
+                },
+              ]}
+            />
+          </TabsContent>
+        )}
+      </Tabs>
+    </div>
+  );
+}

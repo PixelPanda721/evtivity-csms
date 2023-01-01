@@ -1,0 +1,468 @@
+// Copyright (c) 2024-2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { eq, and, desc, sql, count } from 'drizzle-orm';
+import { db } from '@evtivity/database';
+import { displayMessages, chargingStations } from '@evtivity/database';
+import { zodSchema } from '../lib/zod-schema.js';
+import { ID_PARAMS } from '../lib/id-validation.js';
+import { paginationQuery } from '../lib/pagination.js';
+import type { PaginatedResponse } from '../lib/pagination.js';
+import { paginatedResponse, itemResponse, errorWith } from '../lib/response-schemas.js';
+import { ERROR_CODES } from '../lib/error-codes.generated.js';
+import { sendOcppCommandAndWait } from '../lib/ocpp-command.js';
+import { getUserSiteIds, checkStationSiteAccess } from '../lib/site-access.js';
+import { authorize } from '../middleware/rbac.js';
+
+const displayMessageItem = z
+  .object({
+    id: z.string().describe('Identifier'),
+    stationId: z.string().describe('Charging station identifier'),
+    ocppMessageId: z.number().int().min(0).describe('OCPP message slot ID assigned on the station'),
+    priority: z
+      .enum(['AlwaysFront', 'InFront', 'NormalCycle'])
+      .describe('OCPP display priority level'),
+    status: z
+      .enum(['pending', 'accepted', 'rejected', 'cleared', 'expired'])
+      .describe('Lifecycle status of this message'),
+    format: z.enum(['ASCII', 'HTML', 'URI', 'UTF8', 'QRCODE']).describe('Content encoding format'),
+    content: z.string().max(1024).describe('Message body to display on the station'),
+    language: z.string().max(8).nullable().describe('ISO 639-1 language code'),
+    state: z
+      .enum(['Charging', 'Faulted', 'Idle', 'Unavailable', 'Suspended', 'Discharging'])
+      .nullable()
+      .describe('Operating state in which the message is shown'),
+    startDateTime: z.coerce.date().nullable().describe('Earliest time the message is displayed'),
+    endDateTime: z.coerce.date().nullable().describe('Latest time the message is displayed'),
+    transactionId: z
+      .string()
+      .max(36)
+      .nullable()
+      .describe('OCPP transaction the message is scoped to'),
+    evseId: z.number().int().min(0).nullable().describe('OCPP EVSE the message targets'),
+    messageExtra: z
+      .array(z.record(z.unknown()))
+      .max(50)
+      .nullable()
+      .describe('Additional OCPP message components'),
+    ocppResponse: z
+      .record(z.unknown())
+      .nullable()
+      .describe('Raw response payload from the station'),
+    createdAt: z.coerce.date().describe('Timestamp when created'),
+    updatedAt: z.coerce.date().describe('Timestamp when last modified'),
+  })
+  .passthrough();
+
+const clearMessageResponse = z
+  .object({ status: z.literal('cleared').describe('Outcome status') })
+  .passthrough();
+
+const refreshMessageResponse = z
+  .object({ status: z.string().describe('Result status returned by the station') })
+  .passthrough();
+
+const stationIdParams = z.object({
+  stationId: ID_PARAMS.stationId.describe('Charging station ID'),
+});
+const messageIdParams = z.object({
+  stationId: ID_PARAMS.stationId.describe('Charging station ID'),
+  id: z.coerce.number().int().min(1).describe('Display message ID'),
+});
+
+const listMessagesQuery = paginationQuery.extend({
+  status: z
+    .enum(['pending', 'accepted', 'rejected', 'cleared', 'expired'])
+    .optional()
+    .describe('Filter by message status'),
+});
+
+const createMessageBody = z.object({
+  priority: z
+    .enum(['AlwaysFront', 'InFront', 'NormalCycle'])
+    .describe('OCPP display priority level'),
+  format: z.enum(['ASCII', 'HTML', 'URI', 'UTF8', 'QRCODE']).describe('Content encoding format'),
+  content: z.string().min(1).max(1024),
+  language: z.string().max(8).optional().describe('ISO 639-1 language code'),
+  state: z
+    .enum(['Charging', 'Faulted', 'Idle', 'Unavailable', 'Suspended', 'Discharging'])
+    .optional()
+    .describe('Show message only when station is in this state'),
+  startDateTime: z.string().datetime().optional().describe('ISO 8601 start time for the message'),
+  endDateTime: z.string().datetime().optional().describe('ISO 8601 end time for the message'),
+  transactionId: z.string().max(36).optional().describe('Limit display to this transaction'),
+  evseId: z.coerce.number().int().min(0).optional().describe('OCPP EVSE ID to target'),
+  messageExtra: z
+    .array(z.record(z.unknown()))
+    .optional()
+    .describe('Additional OCPP message components'),
+});
+
+export function displayMessageRoutes(app: FastifyInstance): void {
+  // List display messages for a station
+  app.get(
+    '/stations/:stationId/display-messages',
+    {
+      onRequest: [authorize('stations:read')],
+      schema: {
+        tags: ['Display Messages'],
+        summary: 'List display messages for a station',
+        operationId: 'listDisplayMessages',
+        security: [{ bearerAuth: [] }],
+        params: zodSchema(stationIdParams),
+        querystring: zodSchema(listMessagesQuery),
+        response: { 200: paginatedResponse(displayMessageItem) },
+      },
+    },
+    async (request) => {
+      const { stationId } = request.params as z.infer<typeof stationIdParams>;
+      const query = request.query as z.infer<typeof listMessagesQuery>;
+
+      const { userId } = request.user as { userId: string };
+      if (!(await checkStationSiteAccess(stationId, userId))) {
+        return { data: [], total: 0 };
+      }
+
+      const page = query.page;
+      const limit = query.limit;
+      const offset = (page - 1) * limit;
+
+      const conditions = [eq(displayMessages.stationId, stationId)];
+      if (query.status != null) {
+        conditions.push(eq(displayMessages.status, query.status));
+      }
+
+      const where = and(...conditions);
+
+      const [data, totalResult] = await Promise.all([
+        db
+          .select()
+          .from(displayMessages)
+          .where(where)
+          .orderBy(desc(displayMessages.createdAt), desc(displayMessages.id))
+          .limit(limit)
+          .offset(offset),
+        db.select({ count: count() }).from(displayMessages).where(where),
+      ]);
+
+      return { data, total: totalResult[0]?.count ?? 0 } satisfies PaginatedResponse<
+        (typeof data)[number]
+      >;
+    },
+  );
+
+  // Create and send a display message
+  app.post(
+    '/stations/:stationId/display-messages',
+    {
+      onRequest: [authorize('stations:write')],
+      schema: {
+        tags: ['Display Messages'],
+        summary: 'Create and send a display message to a station',
+        description:
+          'Inserts a display_messages row with a freshly allocated ocppMessageId, then dispatches SetDisplayMessage and waits synchronously for the station response. The row status flips to accepted or rejected based on the station reply. Returns 504 on timeout, 502 on station rejection, and 400 if the station is offline.',
+        operationId: 'createDisplayMessage',
+        security: [{ bearerAuth: [] }],
+        params: zodSchema(stationIdParams),
+        body: zodSchema(createMessageBody),
+        response: {
+          200: itemResponse(displayMessageItem),
+          400: errorWith('Bad request', [ERROR_CODES.STATION_OFFLINE, ERROR_CODES.NOT_SUPPORTED]),
+          404: errorWith('Station not found', [ERROR_CODES.STATION_NOT_FOUND]),
+          500: errorWith('Internal server error', [ERROR_CODES.MESSAGE_CREATE_FAILED]),
+          502: errorWith('Station rejected the command', [ERROR_CODES.MESSAGE_SEND_FAILED]),
+          504: errorWith('Station did not respond within timeout', [ERROR_CODES.MESSAGE_TIMEOUT]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const { stationId } = request.params as z.infer<typeof stationIdParams>;
+      const body = request.body as z.infer<typeof createMessageBody>;
+
+      // Find station
+      const [station] = await db
+        .select({
+          id: chargingStations.id,
+          stationId: chargingStations.stationId,
+          siteId: chargingStations.siteId,
+          isOnline: chargingStations.isOnline,
+          ocppProtocol: chargingStations.ocppProtocol,
+        })
+        .from(chargingStations)
+        .where(eq(chargingStations.id, stationId));
+
+      if (station == null) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+
+      const { userId } = request.user as { userId: string };
+      const siteIds = await getUserSiteIds(userId);
+      if (siteIds != null && station.siteId != null && !siteIds.includes(station.siteId)) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+
+      if (!station.isOnline) {
+        await reply.status(400).send({ error: 'Station is offline', code: 'STATION_OFFLINE' });
+        return;
+      }
+
+      // SetDisplayMessage is OCPP 2.1 only. Reject before INSERT so a 1.6
+      // station does not leave an unresolvable pending row behind when the
+      // command-translation layer downstream returns NotSupported.
+      if (station.ocppProtocol !== 'ocpp2.1') {
+        await reply.status(400).send({
+          error: 'SetDisplayMessage requires OCPP 2.1',
+          code: 'NOT_SUPPORTED',
+        });
+        return;
+      }
+
+      // Generate next ocppMessageId for this station
+      const maxResult = await db
+        .select({ maxId: sql<number>`COALESCE(MAX(${displayMessages.ocppMessageId}), 0)` })
+        .from(displayMessages)
+        .where(eq(displayMessages.stationId, stationId));
+      const ocppMessageId = (maxResult[0]?.maxId ?? 0) + 1;
+
+      // Insert row with pending status
+      const [message] = await db
+        .insert(displayMessages)
+        .values({
+          stationId,
+          ocppMessageId,
+          priority: body.priority,
+          status: 'pending',
+          format: body.format,
+          content: body.content,
+          language: body.language ?? null,
+          state: body.state ?? null,
+          startDateTime: body.startDateTime != null ? new Date(body.startDateTime) : null,
+          endDateTime: body.endDateTime != null ? new Date(body.endDateTime) : null,
+          transactionId: body.transactionId ?? null,
+          evseId: body.evseId ?? null,
+          messageExtra: body.messageExtra ?? null,
+        })
+        .returning();
+
+      if (message == null) {
+        await reply
+          .status(500)
+          .send({ error: 'Failed to create message', code: 'MESSAGE_CREATE_FAILED' });
+        return;
+      }
+
+      // Build OCPP SetDisplayMessage payload
+      const messageContent: Record<string, unknown> = {
+        format: body.format,
+        content: body.content,
+      };
+      if (body.language != null) messageContent['language'] = body.language;
+
+      const messageInfo: Record<string, unknown> = {
+        id: ocppMessageId,
+        priority: body.priority,
+        message: messageContent,
+      };
+      if (body.state != null) messageInfo['state'] = body.state;
+      if (body.startDateTime != null) messageInfo['startDateTime'] = body.startDateTime;
+      if (body.endDateTime != null) messageInfo['endDateTime'] = body.endDateTime;
+      if (body.transactionId != null) messageInfo['transactionId'] = body.transactionId;
+      if (body.evseId != null) {
+        messageInfo['display'] = { evse: { id: body.evseId } };
+      }
+
+      const result = await sendOcppCommandAndWait(station.stationId, 'SetDisplayMessage', {
+        message: messageInfo,
+      });
+
+      if (result.error != null) {
+        const isTimeout = result.error.includes('No response within');
+        await reply.status(isTimeout ? 504 : 502).send({
+          error: result.error,
+          code: isTimeout ? 'MESSAGE_TIMEOUT' : 'MESSAGE_SEND_FAILED',
+        });
+        return;
+      }
+
+      // Update status based on station response
+      const responseStatus = result.response?.['status'] as string | undefined;
+      const newStatus =
+        responseStatus === 'Accepted' ? ('accepted' as const) : ('rejected' as const);
+
+      const [updated] = await db
+        .update(displayMessages)
+        .set({ status: newStatus, ocppResponse: result.response ?? null, updatedAt: new Date() })
+        .where(eq(displayMessages.id, message.id))
+        .returning();
+
+      return updated;
+    },
+  );
+
+  // Clear a display message
+  app.delete(
+    '/stations/:stationId/display-messages/:id',
+    {
+      onRequest: [authorize('stations:write')],
+      schema: {
+        tags: ['Display Messages'],
+        summary: 'Clear a display message from a station',
+        description:
+          'Dispatches ClearDisplayMessage to the station for the given OCPP message slot and marks the row cleared on Accepted. Returns 400 if the message is not in accepted state, 502 on station rejection, and 504 on timeout.',
+        operationId: 'clearDisplayMessage',
+        security: [{ bearerAuth: [] }],
+        params: zodSchema(messageIdParams),
+        response: {
+          200: itemResponse(clearMessageResponse),
+          400: errorWith('Bad request', [
+            ERROR_CODES.MESSAGE_CLEAR_REJECTED,
+            ERROR_CODES.MESSAGE_NOT_CLEARABLE,
+          ]),
+          404: errorWith('Message not found', [ERROR_CODES.MESSAGE_NOT_FOUND]),
+          502: errorWith('Station rejected the command', [ERROR_CODES.MESSAGE_CLEAR_FAILED]),
+          504: errorWith('Station did not respond within timeout', [ERROR_CODES.MESSAGE_TIMEOUT]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const { stationId, id } = request.params as z.infer<typeof messageIdParams>;
+
+      const [message] = await db
+        .select({
+          id: displayMessages.id,
+          ocppMessageId: displayMessages.ocppMessageId,
+          status: displayMessages.status,
+          stationOcppId: chargingStations.stationId,
+          siteId: chargingStations.siteId,
+        })
+        .from(displayMessages)
+        .innerJoin(chargingStations, eq(displayMessages.stationId, chargingStations.id))
+        .where(and(eq(displayMessages.id, id), eq(displayMessages.stationId, stationId)));
+
+      if (message == null) {
+        await reply.status(404).send({ error: 'Message not found', code: 'MESSAGE_NOT_FOUND' });
+        return;
+      }
+
+      const { userId } = request.user as { userId: string };
+      const siteIds = await getUserSiteIds(userId);
+      if (siteIds != null && message.siteId != null && !siteIds.includes(message.siteId)) {
+        await reply.status(404).send({ error: 'Message not found', code: 'MESSAGE_NOT_FOUND' });
+        return;
+      }
+
+      if (message.status !== 'accepted') {
+        await reply.status(400).send({
+          error: 'Only accepted messages can be cleared',
+          code: 'MESSAGE_NOT_CLEARABLE',
+        });
+        return;
+      }
+
+      const result = await sendOcppCommandAndWait(message.stationOcppId, 'ClearDisplayMessage', {
+        id: message.ocppMessageId,
+      });
+
+      if (result.error != null) {
+        const isTimeout = result.error.includes('No response within');
+        await reply.status(isTimeout ? 504 : 502).send({
+          error: result.error,
+          code: isTimeout ? 'MESSAGE_TIMEOUT' : 'MESSAGE_CLEAR_FAILED',
+        });
+        return;
+      }
+
+      const responseStatus = result.response?.['status'] as string | undefined;
+      if (responseStatus !== 'Accepted') {
+        await reply.status(400).send({
+          error: `Station rejected clear: ${responseStatus ?? 'Unknown'}`,
+          code: 'MESSAGE_CLEAR_REJECTED',
+        });
+        return;
+      }
+
+      await db
+        .update(displayMessages)
+        .set({ status: 'cleared', ocppResponse: result.response ?? null, updatedAt: new Date() })
+        .where(eq(displayMessages.id, id));
+
+      return { status: 'cleared' };
+    },
+  );
+
+  // Refresh display messages from station
+  app.post(
+    '/stations/:stationId/display-messages/refresh',
+    {
+      onRequest: [authorize('stations:write')],
+      schema: {
+        tags: ['Display Messages'],
+        summary: 'Refresh display messages from a station',
+        description:
+          'Dispatches GetDisplayMessages to the station. Message data arrives asynchronously via the NotifyDisplayMessages event projection, which upserts rows into display_messages. Returns the synchronous Accepted/Rejected status from the trigger call.',
+        operationId: 'refreshDisplayMessages',
+        security: [{ bearerAuth: [] }],
+        params: zodSchema(stationIdParams),
+        response: {
+          200: itemResponse(refreshMessageResponse),
+          400: errorWith('Station offline', [ERROR_CODES.STATION_OFFLINE]),
+          404: errorWith('Station not found', [ERROR_CODES.STATION_NOT_FOUND]),
+          502: errorWith('Station rejected the command', [ERROR_CODES.STATION_REJECTED]),
+          504: errorWith('Station did not respond within timeout', [ERROR_CODES.STATION_TIMEOUT]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const { stationId } = request.params as z.infer<typeof stationIdParams>;
+
+      const [station] = await db
+        .select({
+          id: chargingStations.id,
+          stationId: chargingStations.stationId,
+          siteId: chargingStations.siteId,
+          isOnline: chargingStations.isOnline,
+        })
+        .from(chargingStations)
+        .where(eq(chargingStations.id, stationId));
+
+      if (station == null) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+
+      const { userId } = request.user as { userId: string };
+      const siteIds = await getUserSiteIds(userId);
+      if (siteIds != null && station.siteId != null && !siteIds.includes(station.siteId)) {
+        await reply.status(404).send({ error: 'Station not found', code: 'STATION_NOT_FOUND' });
+        return;
+      }
+
+      if (!station.isOnline) {
+        await reply.status(400).send({ error: 'Station is offline', code: 'STATION_OFFLINE' });
+        return;
+      }
+
+      const requestId = Math.floor(Math.random() * 2147483647);
+
+      const result = await sendOcppCommandAndWait(station.stationId, 'GetDisplayMessages', {
+        requestId,
+      });
+
+      if (result.error != null) {
+        const isTimeout = result.error.includes('No response within');
+        await reply.status(isTimeout ? 504 : 502).send({
+          error: result.error,
+          code: isTimeout ? 'MESSAGE_TIMEOUT' : 'MESSAGE_REFRESH_FAILED',
+        });
+        return;
+      }
+
+      const responseStatus = result.response?.['status'] as string | undefined;
+      return { status: responseStatus ?? 'Unknown' };
+    },
+  );
+}

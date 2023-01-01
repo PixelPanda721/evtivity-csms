@@ -1,0 +1,251 @@
+// Copyright (c) 2024-2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { eq } from 'drizzle-orm';
+import { db } from '@evtivity/database';
+import { pricingHolidays, holidayAuditLog, writeAudit } from '@evtivity/database';
+import { zodSchema } from '../lib/zod-schema.js';
+import { itemResponse, arrayResponse, errorWith } from '../lib/response-schemas.js';
+import { ERROR_CODES } from '../lib/error-codes.generated.js';
+import { authorize } from '../middleware/rbac.js';
+import { clearHolidayCache } from '../services/tariff.service.js';
+import { publishPricingChanged } from '../lib/pricing-events.js';
+import { getAuditActor } from '../lib/audit-actor.js';
+
+async function publishHolidayChanged(): Promise<void> {
+  // Clear the in-process holiday cache so the next resolveTariff() call on
+  // this pod reads fresh holiday data. Without this the 60s TTL would defer
+  // every operator-added or operator-deleted holiday for up to a minute
+  // before it takes effect.
+  clearHolidayCache();
+  await publishPricingChanged({ pricingGroupId: null, action: 'holiday.changed' });
+}
+
+const holidayItem = z
+  .object({
+    id: z.number().describe('Identifier'),
+    name: z.string().describe('Holiday name'),
+    date: z.string().describe('Holiday date in YYYY-MM-DD format'),
+    createdAt: z.coerce.date().describe('Timestamp when created'),
+  })
+  .passthrough();
+
+const createHolidayBody = z.object({
+  name: z.string().max(255).describe('Holiday name'),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD format')
+    .describe('Holiday date'),
+});
+
+const bulkCreateBody = z.object({
+  holidays: z
+    .array(
+      z.object({
+        name: z.string().max(255),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD format'),
+      }),
+    )
+    .min(1)
+    .max(100),
+});
+
+const bulkCreateResponse = z
+  .object({
+    created: z
+      .array(holidayItem)
+      .describe('Holidays inserted in this request, with their assigned IDs'),
+    skipped: z
+      .array(
+        z
+          .object({
+            date: z.string().describe('Holiday date that was not inserted'),
+            reason: z
+              .enum(['duplicate'])
+              .describe('Why the row was skipped (currently always duplicate)'),
+          })
+          .passthrough(),
+      )
+      .describe(
+        'Holidays that collided with an existing date. Operators can use this to verify import coverage instead of refetching the full list.',
+      ),
+  })
+  .passthrough();
+
+const idParams = z.object({
+  id: z.coerce.number().int().min(1).describe('Holiday ID'),
+});
+
+export function holidayRoutes(app: FastifyInstance): void {
+  app.get(
+    '/pricing-holidays',
+    {
+      onRequest: [authorize('pricing:read')],
+      schema: {
+        tags: ['Pricing'],
+        summary: 'List all pricing holidays',
+        operationId: 'listPricingHolidays',
+        security: [{ bearerAuth: [] }],
+        response: { 200: arrayResponse(holidayItem) },
+      },
+    },
+    async () => {
+      return db.select().from(pricingHolidays);
+    },
+  );
+
+  app.post(
+    '/pricing-holidays',
+    {
+      onRequest: [authorize('pricing:write')],
+      schema: {
+        tags: ['Pricing'],
+        summary: 'Create a pricing holiday',
+        operationId: 'createPricingHoliday',
+        security: [{ bearerAuth: [] }],
+        body: zodSchema(createHolidayBody),
+        response: {
+          201: itemResponse(holidayItem),
+          409: errorWith('Duplicate holiday', [ERROR_CODES.DUPLICATE_HOLIDAY]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const body = request.body as z.infer<typeof createHolidayBody>;
+      try {
+        const [holiday] = await db.insert(pricingHolidays).values(body).returning();
+        if (holiday != null) {
+          await writeAudit(
+            { table: holidayAuditLog, idColumn: 'holiday_id' },
+            {
+              entityId: String(holiday.id),
+              entityIdSnapshot: String(holiday.id),
+              action: 'created',
+              ...getAuditActor(request),
+              after: holiday,
+            },
+            db,
+            request.log,
+          );
+        }
+        await publishHolidayChanged();
+        await reply.status(201).send(holiday);
+      } catch (err: unknown) {
+        const pgErr = err != null && typeof err === 'object' && 'cause' in err ? err.cause : err;
+        if (
+          pgErr != null &&
+          typeof pgErr === 'object' &&
+          'code' in pgErr &&
+          String(pgErr.code) === '23505'
+        ) {
+          await reply.status(409).send({
+            error: 'A holiday already exists for this date',
+            code: 'DUPLICATE_HOLIDAY',
+          });
+          return;
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.delete(
+    '/pricing-holidays/:id',
+    {
+      onRequest: [authorize('pricing:write')],
+      schema: {
+        tags: ['Pricing'],
+        summary: 'Delete a pricing holiday',
+        operationId: 'deletePricingHoliday',
+        security: [{ bearerAuth: [] }],
+        params: zodSchema(idParams),
+        response: {
+          204: { type: 'null' as const },
+          404: errorWith('Holiday not found', [ERROR_CODES.HOLIDAY_NOT_FOUND]),
+        },
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as z.infer<typeof idParams>;
+      const [existing] = await db.select().from(pricingHolidays).where(eq(pricingHolidays.id, id));
+      if (existing == null) {
+        await reply.status(404).send({ error: 'Holiday not found', code: 'HOLIDAY_NOT_FOUND' });
+        return;
+      }
+      await db.delete(pricingHolidays).where(eq(pricingHolidays.id, id));
+      await writeAudit(
+        { table: holidayAuditLog, idColumn: 'holiday_id' },
+        {
+          entityId: String(id),
+          entityIdSnapshot: String(id),
+          action: 'deleted',
+          ...getAuditActor(request),
+          before: existing,
+        },
+        db,
+        request.log,
+      );
+      await publishHolidayChanged();
+      await reply.status(204).send();
+    },
+  );
+
+  app.post(
+    '/pricing-holidays/bulk',
+    {
+      onRequest: [authorize('pricing:write')],
+      schema: {
+        tags: ['Pricing'],
+        summary: 'Bulk create pricing holidays',
+        operationId: 'bulkCreatePricingHolidays',
+        security: [{ bearerAuth: [] }],
+        body: zodSchema(bulkCreateBody),
+        response: { 201: itemResponse(bulkCreateResponse) },
+      },
+    },
+    async (request, reply) => {
+      const body = request.body as z.infer<typeof bulkCreateBody>;
+      const result = await db
+        .insert(pricingHolidays)
+        .values(body.holidays)
+        .onConflictDoNothing()
+        .returning();
+      // Diff the request against the returned rows so the response surfaces
+      // which dates were skipped due to existing duplicates. Without this an
+      // operator who re-runs an import has no way to tell whether the missing
+      // rows are intentional gaps or unnoticed collisions.
+      const insertedDates = new Set(result.map((r) => r.date));
+      const skipped = body.holidays
+        .filter((h) => !insertedDates.has(h.date))
+        .map((h) => ({ date: h.date, reason: 'duplicate' as const }));
+
+      if (result.length > 0) {
+        // Fire the per-row audit writes in parallel. writeAudit is fail-open
+        // (catches and warn-logs internally, never throws), so a slower row
+        // can't block the rest, and the bulk endpoint's worst-case latency
+        // drops from N x audit_write_ms to roughly one audit_write_ms.
+        await Promise.all(
+          result.map((h) =>
+            writeAudit(
+              { table: holidayAuditLog, idColumn: 'holiday_id' },
+              {
+                entityId: String(h.id),
+                entityIdSnapshot: String(h.id),
+                action: 'created',
+                ...getAuditActor(request),
+                after: h,
+                notes: 'bulk import',
+              },
+              db,
+              request.log,
+            ),
+          ),
+        );
+        await publishHolidayChanged();
+      }
+      await reply.status(201).send({ created: result, skipped });
+    },
+  );
+}
